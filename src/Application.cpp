@@ -1,0 +1,842 @@
+#include "Application.h"
+#include <iostream>
+#include <algorithm>
+#include <vector>
+#include <filesystem>
+#include <string>
+
+#include "imgui.h"
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+
+#include "ModelLoader.h" 
+#include "GeometryUtils.h"
+#include "GeometryGenerator.h"
+#include "OBJLoader.h"
+
+namespace fs = std::filesystem;
+
+Application::Application(const std::string& title, int width, int height)
+    : appTitle(title), scrWidth(width), scrHeight(height), 
+      deltaTime(0.0f), lastFrame(0.0f), 
+      isMousePressed(false), isDragging(false), firstMouse(true),
+      camera(nullptr), scene(nullptr), mainShader(nullptr)
+{
+    lastX = width / 2.0f;
+    lastY = height / 2.0f;
+}
+
+Application::~Application() {
+    if (scene) delete scene;
+    if (camera) delete camera;
+    if (mainShader) delete mainShader;
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+}
+
+bool Application::InitGLFW() {
+    glfwInit();
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+#ifdef __APPLE__
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+#endif
+
+    window = glfwCreateWindow(scrWidth, scrHeight, appTitle.c_str(), NULL, NULL);
+    if (!window) return false;
+    glfwMakeContextCurrent(window);
+    glfwSetWindowUserPointer(window, this);
+    
+    glfwSetFramebufferSizeCallback(window, FramebufferSizeCallback);
+    glfwSetCursorPosCallback(window, MouseCallback);
+    glfwSetScrollCallback(window, ScrollCallback);
+    glfwSetMouseButtonCallback(window, MouseButtonCallback);
+
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) return false;
+    glEnable(GL_DEPTH_TEST);
+    return true;
+}
+
+bool Application::InitImGui() {
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.FontGlobalScale = 1.2f;
+    ImGui::StyleColorsDark();
+    
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.3f, 0.6f, 0.9f, 1.0f);
+
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 330");
+    return true;
+}
+
+void Application::InitScene() {
+    camera = new Camera(glm::vec3(0.0f, 4.0f, 8.0f));
+    scene = new SceneContext();
+    mainShader = new Shader("assets/shaders/vertex.glsl", "assets/shaders/fragment.glsl");
+
+    // 地面
+    Mesh* floorMesh = GeometryUtils::CreateCube();
+    SceneObject* floorObj = new SceneObject("Ground Plane", floorMesh);
+    floorObj->scale = glm::vec3(20.0f, 0.01f, 20.0f);
+    floorObj->position = glm::vec3(0.0f, -0.01f, 0.0f);
+    floorObj->color = glm::vec3(0.25f, 0.25f, 0.25f);
+    scene->AddObject(floorObj);
+
+    // 默认测试物体
+    Mesh* cubeMesh = GeometryUtils::CreateCube();
+    SceneObject* cubeObj = new SceneObject("Cube", cubeMesh);
+    cubeObj->position = glm::vec3(0.0f, 0.5f, 0.0f);
+    cubeObj->color = glm::vec3(0.8f, 0.5f, 0.2f);
+    scene->AddObject(cubeObj);
+
+    scene->selectedObject = nullptr;
+}
+
+void Application::DeleteSelectedObject() {
+    if (!scene || !scene->selectedObject) return;
+    auto& objs = scene->objects;
+    for (auto it = objs.begin(); it != objs.end(); ) {
+        if (*it == scene->selectedObject) {
+            delete (*it)->mesh; 
+            delete *it;
+            it = objs.erase(it);
+            scene->selectedObject = nullptr;
+            break; 
+        } else {
+            ++it;
+        }
+    }
+}
+
+// [新增] 更新文件列表
+void Application::UpdateFileList(const std::string& directory) {
+    fileList.clear();
+    dirList.clear();
+    
+    try {
+        // 添加上级目录
+        dirList.push_back("..");
+        
+        // 检查目录是否存在
+        if (!fs::exists(directory) || !fs::is_directory(directory)) {
+            std::cerr << "Error: Directory does not exist or is not a directory: " << directory << std::endl;
+            return;
+        }
+        
+        // 遍历目录，跳过权限被拒绝的文件
+        for (const auto& entry : fs::directory_iterator(directory, fs::directory_options::skip_permission_denied)) {
+            try {
+                if (entry.is_directory()) {
+                    dirList.push_back(entry.path().filename().string());
+                } else if (entry.is_regular_file()) {
+                    std::string filename = entry.path().filename().string();
+                    if (fileFilter.empty() || filename.find(fileFilter) != std::string::npos) {
+                        fileList.push_back(filename);
+                    }
+                }
+            } catch (const std::exception& e) {
+                // 忽略单个文件/目录的访问错误
+                continue;
+            }
+        }
+        
+        // 排序目录和文件
+        std::sort(dirList.begin(), dirList.end());
+        std::sort(fileList.begin(), fileList.end());
+        
+        currentDirectory = directory;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: Failed to read directory: " << directory << ". Reason: " << e.what() << std::endl;
+        // 使用当前目录作为回退
+        currentDirectory = "./";
+    }
+}
+
+// [新增] 渲染文件选择器UI
+void Application::RenderFileDialog() {
+    if (!isFileDialogOpen && !isSaveDialogOpen) return;
+    
+    // 确保selectedFilePath不为空
+    if (!selectedFilePath) {
+        if (isSaveDialogOpen) {
+            isSaveDialogOpen = false;
+        } else {
+            isFileDialogOpen = false;
+        }
+        return;
+    }
+    
+    ImGui::SetNextWindowSize(ImVec2(800, 600), ImGuiCond_FirstUseEver);
+    ImGui::Begin(dialogTitle.c_str(), isSaveDialogOpen ? &isSaveDialogOpen : &isFileDialogOpen, ImGuiWindowFlags_NoCollapse);
+    
+    // 目录导航栏
+    ImGui::Text("Current Directory: %s", currentDirectory.c_str());
+    ImGui::Separator();
+    
+    // 目录列表
+    if (ImGui::BeginListBox("##Directories", ImVec2(0, 150))) {
+        for (size_t i = 0; i < dirList.size(); i++) {
+            const auto& dir = dirList[i];
+            ImGui::PushID(static_cast<int>(i)); // 添加唯一ID
+            if (ImGui::Selectable(dir.c_str())) {
+                try {
+                    if (dir == "..") {
+                        // 前往上级目录
+                        fs::path parentPath = fs::path(currentDirectory).parent_path();
+                        UpdateFileList(parentPath.string());
+                    } else {
+                        // 进入子目录
+                        fs::path newPath = fs::path(currentDirectory) / dir;
+                        UpdateFileList(newPath.string());
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "Error: " << e.what() << std::endl;
+                }
+            }
+            ImGui::PopID(); // 弹出ID
+        }
+        ImGui::EndListBox();
+    }
+    
+    // 文件列表
+    if (!isDirSelection) {
+        ImGui::Separator();
+        ImGui::Text("Files:");
+        if (ImGui::BeginListBox("##Files", ImVec2(0, 200))) {
+            for (size_t i = 0; i < fileList.size(); i++) {
+                const auto& file = fileList[i];
+                ImGui::PushID(static_cast<int>(i)); // 添加唯一ID
+                if (ImGui::Selectable(file.c_str())) {
+                    try {
+                        // 选择文件
+                        fs::path fullPath = fs::path(currentDirectory) / file;
+                        std::string fullPathStr = fullPath.string();
+                        
+                        // 安全地复制字符串，避免缓冲区溢出
+                        if (fullPathStr.length() < 256) {
+                            strcpy(selectedFilePath, fullPathStr.c_str());
+                        } else {
+                            // 如果路径太长，只复制前255个字符
+                            strncpy(selectedFilePath, fullPathStr.c_str(), 255);
+                            selectedFilePath[255] = '\0';
+                        }
+                        
+                        if (isSaveDialogOpen) {
+                            isSaveDialogOpen = false;
+                        } else {
+                            isFileDialogOpen = false;
+                        }
+                    } catch (const std::exception& e) {
+                        std::cerr << "Error: " << e.what() << std::endl;
+                    }
+                }
+                ImGui::PopID(); // 弹出ID
+            }
+            ImGui::EndListBox();
+        }
+    }
+    
+    // 保存对话框的文件名输入
+    if (isSaveDialogOpen) {
+        ImGui::Separator();
+        static char saveFileName[256] = "";
+        ImGui::Text("File Name:");
+        ImGui::InputText("##SaveFileName", saveFileName, sizeof(saveFileName));
+        
+        if (ImGui::Button("Save", ImVec2(100, 0))) {
+            if (strlen(saveFileName) > 0) {
+                try {
+                    std::string fileName(saveFileName);
+                    
+                    // 自动添加.obj扩展名（如果没有的话）
+                    if (!fileFilter.empty() && fileName.find(fileFilter) == std::string::npos) {
+                        fileName += fileFilter;
+                    }
+                    
+                    fs::path fullPath = fs::path(currentDirectory) / fileName;
+                    std::string fullPathStr = fullPath.string();
+                    
+                    // 安全地复制字符串，避免缓冲区溢出
+                    if (fullPathStr.length() < 256) {
+                        strcpy(selectedFilePath, fullPathStr.c_str());
+                    } else {
+                        // 如果路径太长，只复制前255个字符
+                        strncpy(selectedFilePath, fullPathStr.c_str(), 255);
+                        selectedFilePath[255] = '\0';
+                    }
+                    isSaveDialogOpen = false;
+                } catch (const std::exception& e) {
+                    std::cerr << "Error: " << e.what() << std::endl;
+                }
+            }
+        }
+    }
+    
+    // 取消按钮
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+        if (isSaveDialogOpen) {
+            isSaveDialogOpen = false;
+        } else {
+            isFileDialogOpen = false;
+        }
+    }
+    
+    ImGui::End();
+}
+
+// [新增] 打开文件选择器
+void Application::OpenFileDialog(char* buffer, const std::string& title, const std::string& filter, bool isSave, bool isDir) {
+    // 确保buffer不为空
+    if (!buffer) {
+        std::cerr << "Error: Buffer is null" << std::endl;
+        return;
+    }
+    
+    selectedFilePath = buffer;
+    dialogTitle = title;
+    fileFilter = filter;
+    isDirSelection = isDir;
+    
+    try {
+        // 获取当前路径
+        std::string currentPath = fs::current_path().string();
+        UpdateFileList(currentPath);
+        
+        if (isSave) {
+            isSaveDialogOpen = true;
+        } else {
+            isFileDialogOpen = true;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "Error: Failed to open file dialog: " << e.what() << std::endl;
+        // 重置状态
+        selectedFilePath = nullptr;
+        isSaveDialogOpen = false;
+        isFileDialogOpen = false;
+    }
+}
+
+void Application::Run() {
+    if (!InitGLFW()) return;
+    if (!InitImGui()) return;
+    InitScene();
+
+    while (!glfwWindowShouldClose(window)) {
+        float currentFrame = glfwGetTime();
+        deltaTime = currentFrame - lastFrame;
+        lastFrame = currentFrame;
+
+        ProcessInput();
+
+        glClearColor(0.12f, 0.12f, 0.12f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        RenderScene();
+        RenderUI();
+
+        glfwSwapBuffers(window);
+        glfwPollEvents();
+    }
+}
+
+void Application::ProcessInput() {
+    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
+        glfwSetWindowShouldClose(window, true);
+
+    if (ImGui::GetIO().WantCaptureKeyboard) return;
+
+    if (camera) {
+        float speed = deltaTime;
+        if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) speed *= 3.0f;
+
+        if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) camera->ProcessKeyboard(FORWARD, speed);
+        if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) camera->ProcessKeyboard(BACKWARD, speed);
+        if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) camera->ProcessKeyboard(LEFT, speed);
+        if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) camera->ProcessKeyboard(RIGHT, speed);
+        if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) camera->ProcessKeyboard(DOWN, speed);
+        if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) camera->ProcessKeyboard(UP, speed);
+    }
+
+    static bool deletePressed = false;
+    if (glfwGetKey(window, GLFW_KEY_BACKSPACE) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DELETE) == GLFW_PRESS) {
+        if (!deletePressed) {
+            DeleteSelectedObject();
+            deletePressed = true;
+        }
+    } else {
+        deletePressed = false;
+    }
+}
+
+// ---------------- 射线检测算法 ----------------
+
+// 射线与平面相交检测
+// P = rayOrigin + t * rayDir
+// (P - planePoint) . planeNormal = 0
+bool Application::IntersectRayPlane(const glm::vec3& rayOrigin, const glm::vec3& rayDir, 
+                                   const glm::vec3& planeNormal, const glm::vec3& planePoint, 
+                                   float& t) {
+    float denom = glm::dot(planeNormal, rayDir);
+    if (abs(denom) > 1e-6) { // 避免平行
+        glm::vec3 p0l0 = planePoint - rayOrigin;
+        t = glm::dot(p0l0, planeNormal) / denom;
+        return (t >= 0);
+    }
+    return false;
+}
+
+bool Application::IntersectRayAABB(const glm::vec3& rayOrigin, const glm::vec3& rayDir, 
+                                   const glm::vec3& boxMin, const glm::vec3& boxMax, 
+                                   float& t) {
+    glm::vec3 tMin = (boxMin - rayOrigin) / rayDir;
+    glm::vec3 tMax = (boxMax - rayOrigin) / rayDir;
+    glm::vec3 t1 = glm::min(tMin, tMax);
+    glm::vec3 t2 = glm::max(tMin, tMax);
+    float tNear = glm::max(glm::max(t1.x, t1.y), t1.z);
+    float tFar = glm::min(glm::min(t2.x, t2.y), t2.z);
+    if (tNear > tFar || tFar < 0.0f) return false;
+    t = tNear;
+    return true;
+}
+
+void Application::SelectObjectFromMouse(double xpos, double ypos) {
+    if (!camera || !scene) return;
+
+    // 1. 生成世界空间射线
+        // 确保宽高比有效，避免GLM断言错误
+        float aspectRatio = (scrHeight > 0) ? (float)scrWidth / (float)scrHeight : 1.0f;
+        float x = (2.0f * xpos) / scrWidth - 1.0f;
+        float y = 1.0f - (2.0f * ypos) / scrHeight;
+        glm::vec4 rayClip = glm::vec4(x, y, -1.0f, 1.0f);
+        glm::mat4 projection = glm::perspective(glm::radians(camera->Zoom), aspectRatio, 0.1f, 100.0f);
+        glm::vec4 rayEye = glm::inverse(projection) * rayClip;
+    rayEye = glm::vec4(rayEye.x, rayEye.y, -1.0f, 0.0f);
+    glm::vec3 rayDirWorld = glm::normalize(glm::vec3(glm::inverse(camera->GetViewMatrix()) * rayEye));
+    glm::vec3 rayOriginWorld = camera->Position;
+
+    SceneObject* bestObj = nullptr;
+    float minDistance = std::numeric_limits<float>::max();
+
+    for (auto obj : scene->objects) {
+        glm::mat4 model = glm::mat4(1.0f);
+        model = glm::translate(model, obj->position);
+        model = glm::rotate(model, glm::radians(obj->rotation.y), glm::vec3(0,1,0));
+        model = glm::rotate(model, glm::radians(obj->rotation.x), glm::vec3(1,0,0));
+        model = glm::rotate(model, glm::radians(obj->rotation.z), glm::vec3(0,0,1));
+        model = glm::scale(model, obj->scale);
+
+        glm::mat4 invModel = glm::inverse(model);
+        glm::vec3 rayOriginLocal = glm::vec3(invModel * glm::vec4(rayOriginWorld, 1.0f));
+        glm::vec3 rayDirLocal = glm::vec3(invModel * glm::vec4(rayDirWorld, 0.0f)); 
+        
+        float t = 0.0f;
+        if (IntersectRayAABB(rayOriginLocal, rayDirLocal, glm::vec3(-0.5f), glm::vec3(0.5f), t)) {
+            glm::vec3 hitPointLocal = rayOriginLocal + rayDirLocal * t;
+            glm::vec3 hitPointWorld = glm::vec3(model * glm::vec4(hitPointLocal, 1.0f));
+            float worldDist = glm::distance(camera->Position, hitPointWorld);
+            if (worldDist < minDistance) {
+                minDistance = worldDist;
+                bestObj = obj;
+            }
+        }
+    }
+
+    if (bestObj) {
+        scene->selectedObject = bestObj;
+    }
+}
+
+// 拖拽逻辑：将鼠标投射到 XZ 平面上
+void Application::ProcessDrag(double xpos, double ypos) {
+    if (!scene || !scene->selectedObject || !camera) return;
+
+    // 计算射线
+    float x = (2.0f * xpos) / scrWidth - 1.0f;
+        float y = 1.0f - (2.0f * ypos) / scrHeight;
+        glm::vec4 rayClip = glm::vec4(x, y, -1.0f, 1.0f);
+        // 确保宽高比有效，避免GLM断言错误
+        float aspectRatio = (scrHeight > 0) ? (float)scrWidth / (float)scrHeight : 1.0f;
+        glm::mat4 projection = glm::perspective(glm::radians(camera->Zoom), aspectRatio, 0.1f, 100.0f);
+        glm::vec4 rayEye = glm::inverse(projection) * rayClip;
+        rayEye = glm::vec4(rayEye.x, rayEye.y, -1.0f, 0.0f);
+        glm::vec3 rayDirWorld = glm::normalize(glm::vec3(glm::inverse(camera->GetViewMatrix()) * rayEye));
+        glm::vec3 rayOriginWorld = camera->Position;
+
+    // 构造一个通过物体当前Y坐标的水平面
+    glm::vec3 planeNormal(0.0f, 1.0f, 0.0f);
+    glm::vec3 planePoint(0.0f, scene->selectedObject->position.y, 0.0f);
+
+    float t = 0.0f;
+    if (IntersectRayPlane(rayOriginWorld, rayDirWorld, planeNormal, planePoint, t)) {
+        glm::vec3 hitPoint = rayOriginWorld + rayDirWorld * t;
+        // 更新物体位置 (保持 Y 不变，只移动 XZ)
+        scene->selectedObject->position.x = hitPoint.x;
+        scene->selectedObject->position.z = hitPoint.z;
+    }
+}
+
+// --------------------------------------------------------
+
+void Application::RenderScene() {
+    if (!mainShader || !scene || !camera) return;
+
+    mainShader->use();
+    // 确保宽高比有效，避免GLM断言错误
+    float aspectRatio = (scrHeight > 0) ? (float)scrWidth / (float)scrHeight : 1.0f;
+    glm::mat4 projection = glm::perspective(glm::radians(camera->Zoom), aspectRatio, 0.1f, 100.0f);
+    glm::mat4 view = camera->GetViewMatrix();
+    mainShader->setMat4("projection", projection);
+    mainShader->setMat4("view", view);
+    mainShader->setVec3("viewPos", camera->Position);
+    mainShader->setVec3("lightPos", glm::vec3(2.0f, 4.0f, 2.0f));
+    mainShader->setVec3("lightColor", glm::vec3(1.0f));
+
+    for (auto obj : scene->objects) {
+        glm::mat4 model = glm::mat4(1.0f);
+        model = glm::translate(model, obj->position);
+        model = glm::rotate(model, glm::radians(obj->rotation.x), glm::vec3(1,0,0));
+        model = glm::rotate(model, glm::radians(obj->rotation.y), glm::vec3(0,1,0));
+        model = glm::rotate(model, glm::radians(obj->rotation.z), glm::vec3(0,0,1));
+        model = glm::scale(model, obj->scale);
+
+        mainShader->setMat4("model", model);
+        mainShader->setVec3("objectColor", obj->color);
+
+        if (obj->mesh) obj->mesh->Draw(*mainShader);
+
+        if (obj == scene->selectedObject) {
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            glLineWidth(2.5f);
+            glm::mat4 highlightModel = glm::scale(model, glm::vec3(1.005f)); 
+            mainShader->setMat4("model", highlightModel);
+            
+            if (obj->name.find("Ground") != std::string::npos) {
+                 mainShader->setVec3("objectColor", glm::vec3(0.0f, 1.0f, 0.5f));
+            } else {
+                 mainShader->setVec3("objectColor", glm::vec3(1.0f, 1.0f, 0.0f));
+            }
+            if (obj->mesh) obj->mesh->Draw(*mainShader);
+            
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glLineWidth(1.0f);
+        }
+    }
+}
+
+void Application::RenderUI() {
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    // ---------------- 编辑器主面板 ----------------
+    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(300, 650), ImGuiCond_FirstUseEver); // 加高一点
+    ImGui::Begin("Scene Editor");
+
+    ImGui::Text("SCENE HIERARCHY");
+    ImGui::Separator();
+    
+    ImGui::BeginChild("HierarchyList", ImVec2(0, 150), true);
+    for (size_t i = 0; i < scene->objects.size(); i++) {
+        auto obj = scene->objects[i];
+        bool isSelected = (scene->selectedObject == obj);
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::Selectable(obj->name.c_str(), isSelected)) {
+            scene->selectedObject = obj;
+        }
+        if (isSelected) ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0, 5));
+    ImGui::Text("CREATE & IMPORT");
+    ImGui::Separator();
+
+    // [新增] 添加物体 UI
+    if (ImGui::Button("Cube", ImVec2(60, 0))) {
+        Mesh* mesh = GeometryGenerator::CreateCube();
+        SceneObject* newObj = new SceneObject("New Cube", mesh);
+        newObj->position = glm::vec3(0, 0.5f, 0); // 生成在地面上
+        scene->AddObject(newObj);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Sphere", ImVec2(60, 0))) {
+        Mesh* mesh = GeometryGenerator::CreateSphere(20);
+        SceneObject* newObj = new SceneObject("New Sphere", mesh);
+        newObj->position = glm::vec3(0, 0.5f, 0);
+        scene->AddObject(newObj);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cylinder", ImVec2(80, 0))) {
+        Mesh* mesh = GeometryGenerator::CreateCylinder(0.5f, 1.0f, 20);
+        SceneObject* newObj = new SceneObject("New Cylinder", mesh);
+        newObj->position = glm::vec3(0, 0.5f, 0);
+        scene->AddObject(newObj);
+    }
+    
+    ImGui::Dummy(ImVec2(0, 5));
+    if (ImGui::Button("Cone", ImVec2(60, 0))) {
+        Mesh* mesh = GeometryGenerator::CreateCone(0.5f, 1.0f, 20);
+        SceneObject* newObj = new SceneObject("New Cone", mesh);
+        newObj->position = glm::vec3(0, 0.5f, 0);
+        scene->AddObject(newObj);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Plane", ImVec2(60, 0))) {
+        Mesh* mesh = GeometryGenerator::CreatePlane(2.0f, 2.0f);
+        SceneObject* newObj = new SceneObject("New Plane", mesh);
+        newObj->position = glm::vec3(0, 0.0f, 0);
+        scene->AddObject(newObj);
+    }
+
+    // [新增] 加载 OBJ UI
+    ImGui::Dummy(ImVec2(0, 5));
+    ImGui::Text("Import Model (.obj)");
+    ImGui::InputText("##objPath", objPathBuffer, sizeof(objPathBuffer));
+    ImGui::SameLine();
+    if (ImGui::Button("Browse##obj", ImVec2(60, 0))) {
+        OpenFileDialog(objPathBuffer, "Open OBJ File", ".obj", false, false);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Load##obj", ImVec2(60, 0))) {
+        // 调用新的 OBJLoader 接口
+        Mesh* imported = OBJLoader::Load(objPathBuffer); 
+        if (imported) {
+            SceneObject* newObj = new SceneObject("Imported Model", imported);
+            scene->AddObject(newObj);
+        } else {
+            std::cout << "Failed to load model from " << objPathBuffer << std::endl;
+        }
+    }
+    
+    // [新增] 加载动画序列 UI
+    ImGui::Dummy(ImVec2(0, 5));
+    ImGui::Text("Import Animation Sequence");
+    ImGui::InputText("##animPath", animPathBuffer, sizeof(animPathBuffer));
+    ImGui::SameLine();
+    if (ImGui::Button("Browse##anim", ImVec2(60, 0))) {
+        OpenFileDialog(animPathBuffer, "Select Animation Directory", ".obj", false, true);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Load Seq##anim", ImVec2(80, 0))) {
+        // 调用新的 LoadSequence 接口
+        std::vector<Mesh*> sequence = OBJLoader::LoadSequence(animPathBuffer); 
+        if (!sequence.empty()) {
+            for (size_t i = 0; i < sequence.size(); i++) {
+                Mesh* mesh = sequence[i];
+                if (mesh) {
+                    std::string name = "Anim Frame " + std::to_string(i);
+                    SceneObject* newObj = new SceneObject(name, mesh);
+                    newObj->position = glm::vec3(0, 0.5f, 0);
+                    // 可以根据需要设置不同位置
+                    // newObj->position = glm::vec3(i * 2.0f, 0.5f, 0);
+                    scene->AddObject(newObj);
+                }
+            }
+        } else {
+            std::cout << "Failed to load animation sequence from " << animPathBuffer << std::endl;
+        }
+    }
+    
+    // [新增] 导出功能 UI
+    ImGui::Dummy(ImVec2(0, 10));
+    ImGui::Text("EXPORT");
+    ImGui::Separator();
+    
+    // 导出单个选中物体
+    if (scene->selectedObject) {
+        ImGui::Text("Export Selected Mesh");
+        static char exportMeshPath[256] = "exports/selected_mesh.obj";
+        ImGui::InputText("##exportMeshPath", exportMeshPath, sizeof(exportMeshPath));
+        ImGui::SameLine();
+        if (ImGui::Button("Browse##exportMesh", ImVec2(60, 0))) {
+            OpenFileDialog(exportMeshPath, "Save Mesh As", ".obj", true, false);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Export Mesh##mesh", ImVec2(100, 0))) {
+            bool success = OBJLoader::ExportMesh(scene->selectedObject->mesh, exportMeshPath);
+            if (success) {
+                std::cout << "Successfully exported mesh to: " << exportMeshPath << std::endl;
+            } else {
+                std::cout << "Failed to export mesh to: " << exportMeshPath << std::endl;
+            }
+        }
+    }
+    
+    // 导出整个场景
+    ImGui::Text("Export Entire Scene");
+    static char exportScenePath[256] = "exports/scene.obj";
+    ImGui::InputText("##exportScenePath", exportScenePath, sizeof(exportScenePath));
+    ImGui::SameLine();
+    if (ImGui::Button("Browse##exportScene", ImVec2(60, 0))) {
+        OpenFileDialog(exportScenePath, "Save Scene As", ".obj", true, false);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Export Scene##scene", ImVec2(100, 0))) {
+        bool success = OBJLoader::ExportScene(scene, exportScenePath);
+        if (success) {
+            std::cout << "Successfully exported scene to: " << exportScenePath << std::endl;
+        } else {
+            std::cout << "Failed to export scene to: " << exportScenePath << std::endl;
+        }
+    }
+
+    // ---------------- 属性面板 ----------------
+    if (scene->selectedObject) {
+        ImGui::Dummy(ImVec2(0, 15));
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "INSPECTOR: %s", scene->selectedObject->name.c_str());
+        
+        ImGui::Text("Transform");
+        ImGui::DragFloat3("Pos", (float*)&scene->selectedObject->position, 0.05f);
+        ImGui::DragFloat3("Rot", (float*)&scene->selectedObject->rotation, 1.0f);
+        
+        if (scene->selectedObject->name.find("Ground") != std::string::npos) {
+            ImGui::DragFloat("Size X", &scene->selectedObject->scale.x, 0.1f, 0.1f, 100.0f);
+            ImGui::DragFloat("Size Z", &scene->selectedObject->scale.z, 0.1f, 0.1f, 100.0f);
+        } else {
+            ImGui::DragFloat3("Scale", (float*)&scene->selectedObject->scale, 0.05f, 0.01f, 100.0f);
+        }
+
+        ImGui::Dummy(ImVec2(0, 5));
+        ImGui::Text("Material & Texture");
+        ImGui::ColorEdit3("Color", (float*)&scene->selectedObject->color);
+        
+        // [新增] 纹理 UI
+        ImGui::Text("Texture Path");
+        // 为了能在 InputText 中显示当前对象的路径，我们需要一个临时的 buffer 或者直接操作 string
+        // 这里简单起见，我们显示对象当前的路径，如果用户想改，需要输入
+        // 更好的方式是把 string 转到 buffer
+        static char texBuf[128] = "";
+        // 简单逻辑：如果选中的物体变了，这里最好清空或者 copy 过来。这里简化处理。
+        ImGui::InputText("##texPath", texBuf, sizeof(texBuf));
+        ImGui::SameLine();
+        if (ImGui::Button("Apply Tex")) {
+            scene->selectedObject->texturePath = std::string(texBuf);
+            // 这里还可以调用 Part B/C 的 LoadTexture 接口并赋值 textureId
+            // scene->selectedObject->textureId = ModelLoader::LoadTexture(texBuf);
+            std::cout << "Texture path set to: " << texBuf << std::endl;
+        }
+
+        ImGui::Dummy(ImVec2(0, 15));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.2f, 0.2f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.3f, 0.3f, 1.0f));
+        if (ImGui::Button("DELETE OBJECT", ImVec2(-1, 30))) {
+            DeleteSelectedObject();
+        }
+        ImGui::PopStyleColor(2);
+    } 
+    else {
+        ImGui::Dummy(ImVec2(0, 20));
+        ImGui::TextDisabled("Select an object to edit attributes");
+    }
+
+    ImGui::End();
+    
+    // [新增] 渲染文件选择器
+    RenderFileDialog();
+    
+    ImGui::Render();
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+}
+
+void Application::MouseCallback(GLFWwindow* window, double xpos, double ypos) {
+    Application* app = (Application*)glfwGetWindowUserPointer(window);
+    if (!app) return;
+
+    bool isAltDown = glfwGetKey(window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS;
+    bool isRightMouse = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    bool isLeftMouse = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+
+    // [新增] 拖拽逻辑：如果在拖拽状态且按住左键
+    if (app->isDragging && isLeftMouse) {
+        app->ProcessDrag(xpos, ypos);
+        return; // 拖拽时不处理旋转逻辑
+    }
+
+    if (!isAltDown && !isRightMouse) {
+        app->firstMouse = true;
+        return;
+    }
+
+    if (app->firstMouse) {
+        app->lastX = xpos;
+        app->lastY = ypos;
+        app->firstMouse = false;
+    }
+
+    float xoffset = xpos - app->lastX;
+    float yoffset = app->lastY - ypos; 
+    app->lastX = xpos; app->lastY = ypos;
+
+    if (isAltDown && app->scene && app->scene->selectedObject) {
+        app->scene->selectedObject->rotation.y += xoffset * 0.5f;
+        app->scene->selectedObject->rotation.x -= yoffset * 0.5f;
+    } else if (isRightMouse && app->camera) {
+        app->camera->ProcessMouseMovement(xoffset, yoffset);
+    }
+}
+
+void Application::ScrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
+    Application* app = (Application*)glfwGetWindowUserPointer(window);
+    if (!app || ImGui::GetIO().WantCaptureMouse) return;
+
+    if (app->scene && app->scene->selectedObject) {
+        float scaleFactor = 1.0f + (float)yoffset * 0.1f; 
+        if (scaleFactor < 0.1f) scaleFactor = 0.1f;
+        app->scene->selectedObject->scale *= scaleFactor;
+    } 
+    else if (app->camera) {
+        app->camera->ProcessMouseScroll(yoffset);
+    }
+}
+
+void Application::MouseButtonCallback(GLFWwindow* window, int button, int action, int mods) {
+    Application* app = (Application*)glfwGetWindowUserPointer(window);
+    if (!app || ImGui::GetIO().WantCaptureMouse) return;
+
+    if (action == GLFW_PRESS) {
+        if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+            app->scene->selectedObject = nullptr;
+            app->isMousePressed = true;
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        }
+        else if (button == GLFW_MOUSE_BUTTON_LEFT) {
+            double xpos, ypos;
+            glfwGetCursorPos(window, &xpos, &ypos);
+            app->SelectObjectFromMouse(xpos, ypos);
+            
+            // [新增] 如果点中了物体，进入拖拽状态
+            if (app->scene->selectedObject) {
+                app->isDragging = true;
+            }
+        }
+    } else if (action == GLFW_RELEASE) {
+        if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+            app->isMousePressed = false;
+            app->firstMouse = true;
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
+        else if (button == GLFW_MOUSE_BUTTON_LEFT) {
+            app->isDragging = false; // 释放拖拽
+        }
+    }
+}
+
+void Application::FramebufferSizeCallback(GLFWwindow* window, int width, int height) {
+    glViewport(0, 0, width, height);
+    Application* app = (Application*)glfwGetWindowUserPointer(window);
+    if (app) { app->scrWidth = width; app->scrHeight = height; }
+}
